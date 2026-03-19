@@ -53,6 +53,7 @@ class Hyperparameters:
     # Validation always uses the full fineweb_val split.
     val_batch_size: int = int(os.environ.get("VAL_BATCH_SIZE", 524_288))
     train_log_every: int = int(os.environ.get("TRAIN_LOG_EVERY", 200))
+    val_max_tokens: int = int(os.environ.get("VAL_MAX_TOKENS", 0))
     train_batch_tokens: int = int(os.environ.get("TRAIN_BATCH_TOKENS", 524_288))
     grad_accum_steps: int = int(os.environ.get("GRAD_ACCUM_STEPS", 8))
     train_seq_len: int = int(os.environ.get("TRAIN_SEQ_LEN", os.environ.get("TRAIN_MAX_SEQ_LEN", 1024)))
@@ -553,6 +554,12 @@ INT8_KEEP_FLOAT_STORE_DTYPE = np.float16
 INT8_PER_ROW_SCALE_DTYPE = np.float16
 INT8_CLIP_PERCENTILE = 99.99984
 INT8_CLIP_Q = INT8_CLIP_PERCENTILE / 100.0
+INT8_LOW_RANK_CORRECTION_RANK = int(os.environ.get("INT8_LOW_RANK_CORRECTION_RANK", 1))
+INT8_LOW_RANK_MAX_BYTES = int(os.environ.get("INT8_LOW_RANK_MAX_BYTES", 96_000))
+INT8_LOW_RANK_MIN_NUMEL = int(os.environ.get("INT8_LOW_RANK_MIN_NUMEL", 131_072))
+INT8_LOW_RANK_STORE_DTYPE = np.float16
+INT8_LOW_RANK_OVERSAMPLE = int(os.environ.get("INT8_LOW_RANK_OVERSAMPLE", 4))
+INT8_LOW_RANK_POWER_ITERS = int(os.environ.get("INT8_LOW_RANK_POWER_ITERS", 2))
 
 
 def _np_float32(arr: mx.array) -> np.ndarray:
@@ -586,15 +593,86 @@ def quantize_float_array(arr: mx.array) -> tuple[np.ndarray, np.ndarray]:
     return np.ascontiguousarray(q), scale
 
 
+def dequantize_quantized_array(q: np.ndarray, scale: np.ndarray, dtype: np.dtype = np.float32) -> np.ndarray:
+    q_np = np.asarray(q, dtype=np.int8)
+    scale_np = np.asarray(scale, dtype=np.float32)
+    if scale_np.ndim > 0:
+        out = q_np.astype(np.float32) * scale_np.reshape((q_np.shape[0],) + (1,) * (q_np.ndim - 1))
+    else:
+        out = q_np.astype(np.float32) * float(scale_np)
+    return np.ascontiguousarray(out.astype(dtype, copy=False))
+
+
+def randomized_low_rank_factorization(arr: np.ndarray, rank: int) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+    max_rank = min(rank, arr.shape[0], arr.shape[1])
+    if max_rank <= 0:
+        return None
+    sketch_rank = min(max_rank + max(INT8_LOW_RANK_OVERSAMPLE, 0), arr.shape[0], arr.shape[1])
+    if sketch_rank <= 0:
+        return None
+
+    # Keep export deterministic while avoiding the cost of a full SVD for rank-1/2 corrections.
+    rng = np.random.default_rng(0)
+    omega = rng.standard_normal((arr.shape[1], sketch_rank), dtype=np.float32)
+    q, _ = np.linalg.qr(arr @ omega, mode="reduced")
+    for _ in range(max(INT8_LOW_RANK_POWER_ITERS, 0)):
+        q, _ = np.linalg.qr(arr @ (arr.T @ q), mode="reduced")
+    b = q.T @ arr
+    u_tilde, sing, vh = np.linalg.svd(b, full_matrices=False)
+    u = q @ u_tilde[:, :max_rank]
+    return (
+        np.ascontiguousarray(u.astype(np.float32, copy=False)),
+        np.ascontiguousarray(sing[:max_rank].astype(np.float32, copy=False)),
+        np.ascontiguousarray(vh[:max_rank, :].astype(np.float32, copy=False)),
+    )
+
+
+def build_low_rank_correction(arr: mx.array, q: np.ndarray, scale: np.ndarray, rank: int) -> dict[str, object] | None:
+    if rank <= 0 or arr.ndim != 2 or int(arr.size) < INT8_LOW_RANK_MIN_NUMEL:
+        return None
+    f32 = _np_float32(arr)
+    residual = f32 - dequantize_quantized_array(q, scale, dtype=np.float32)
+    factors = randomized_low_rank_factorization(residual, rank=rank)
+    if factors is None:
+        return None
+    u, sing, vh = factors
+    left = np.ascontiguousarray((u * sing).astype(INT8_LOW_RANK_STORE_DTYPE, copy=False))
+    right = np.ascontiguousarray(vh.astype(INT8_LOW_RANK_STORE_DTYPE, copy=False))
+    captured_energy = float((sing.astype(np.float64, copy=False) ** 2).sum(dtype=np.float64))
+    bytes_used = int(left.nbytes + right.nbytes)
+    if bytes_used <= 0 or captured_energy <= 0.0:
+        return None
+    return {
+        "left": left,
+        "right": right,
+        "rank": int(sing.size),
+        "bytes": bytes_used,
+        "score": captured_energy / bytes_used,
+    }
+
+
 def quantize_state_dict_int8(flat_state: dict[str, mx.array]) -> tuple[dict[str, object], dict[str, int]]:
     quantized: dict[str, np.ndarray] = {}
     scales: dict[str, np.ndarray] = {}
     dtypes: dict[str, str] = {}
     passthrough: dict[str, np.ndarray] = {}
     passthrough_orig_dtypes: dict[str, str] = {}
+    low_rank_left: dict[str, np.ndarray] = {}
+    low_rank_right: dict[str, np.ndarray] = {}
+    low_rank_candidates: list[tuple[str, dict[str, object]]] = []
     qmeta: dict[str, dict[str, object]] = {}
     stats = dict.fromkeys(
-        ("param_count", "num_tensors", "num_float_tensors", "num_nonfloat_tensors", "baseline_tensor_bytes", "int8_payload_bytes"),
+        (
+            "param_count",
+            "num_tensors",
+            "num_float_tensors",
+            "num_nonfloat_tensors",
+            "baseline_tensor_bytes",
+            "int8_payload_bytes",
+            "low_rank_candidate_count",
+            "low_rank_selected_count",
+            "low_rank_bytes",
+        ),
         0,
     )
     for name, arr in flat_state.items():
@@ -623,13 +701,34 @@ def quantize_state_dict_int8(flat_state: dict[str, mx.array]) -> tuple[dict[str,
         scales[name] = s
         dtypes[name] = str(arr.dtype).split(".")[-1]
         stats["int8_payload_bytes"] += int(q.nbytes + s.nbytes)
+        correction = build_low_rank_correction(arr, q, s, rank=INT8_LOW_RANK_CORRECTION_RANK)
+        if correction is not None:
+            low_rank_candidates.append((name, correction))
+            stats["low_rank_candidate_count"] += 1
+    if INT8_LOW_RANK_MAX_BYTES > 0 and low_rank_candidates:
+        remaining_low_rank_bytes = INT8_LOW_RANK_MAX_BYTES
+        low_rank_candidates.sort(key=lambda item: item[1]["score"], reverse=True)
+        for name, correction in low_rank_candidates:
+            bytes_used = int(correction["bytes"])
+            if bytes_used > remaining_low_rank_bytes:
+                continue
+            low_rank_left[name] = correction["left"]
+            low_rank_right[name] = correction["right"]
+            qmeta.setdefault(name, {})["low_rank_rank"] = int(correction["rank"])
+            remaining_low_rank_bytes -= bytes_used
+            stats["int8_payload_bytes"] += bytes_used
+            stats["low_rank_selected_count"] += 1
+            stats["low_rank_bytes"] += bytes_used
     obj: dict[str, object] = {
-        "__quant_format__": "int8_clean_per_row_v1",
+        "__quant_format__": "int8_clean_per_row_lowrank_v1",
         "quantized": quantized,
         "scales": scales,
         "dtypes": dtypes,
         "passthrough": passthrough,
     }
+    if low_rank_left:
+        obj["low_rank_left"] = low_rank_left
+        obj["low_rank_right"] = low_rank_right
     if qmeta:
         obj["qmeta"] = qmeta
     if passthrough_orig_dtypes:
@@ -641,15 +740,13 @@ def dequantize_state_dict_int8(quant_obj: dict[str, object]) -> dict[str, mx.arr
     out: dict[str, mx.array] = {}
     qmeta = quant_obj.get("qmeta", {})
     passthrough_orig_dtypes = quant_obj.get("passthrough_orig_dtypes", {})
+    low_rank_left = quant_obj.get("low_rank_left", {})
+    low_rank_right = quant_obj.get("low_rank_right", {})
     for name, q in quant_obj["quantized"].items():
-        q_np = np.asarray(q, dtype=np.int8)
         dtype_name = quant_obj["dtypes"][name]
-        scale = np.asarray(quant_obj["scales"][name], dtype=np.float32)
-        if qmeta.get(name, {}).get("scheme") == "per_row" or scale.ndim > 0:
-            # Broadcast the saved row scale back across trailing dimensions.
-            out_arr = q_np.astype(np.float32) * scale.reshape((q_np.shape[0],) + (1,) * (q_np.ndim - 1))
-        else:
-            out_arr = q_np.astype(np.float32) * float(scale)
+        out_arr = dequantize_quantized_array(q, quant_obj["scales"][name], dtype=np.float32)
+        if name in low_rank_left:
+            out_arr = out_arr + np.asarray(low_rank_left[name], dtype=np.float32) @ np.asarray(low_rank_right[name], dtype=np.float32)
         out[name] = mx.array(out_arr, dtype=MX_DTYPE_FROM_NAME[dtype_name])
     for name, arr in quant_obj["passthrough"].items():
         # Restore small tensors, undoing the temporary fp16 storage cast if needed.
@@ -722,13 +819,15 @@ def validate_dataset_tokenizer_pair(data_path: str, tokenizer_path: str) -> tupl
     return dataset_dir.name, actual_train_files, expected_train_files
 
 
-def load_validation_tokens(pattern: str, seq_len: int) -> np.ndarray:
+def load_validation_tokens(pattern: str, seq_len: int, max_tokens: int = 0) -> np.ndarray:
     files = [Path(p) for p in sorted(glob.glob(pattern))]
     if not files:
         raise FileNotFoundError(f"No files found for pattern: {pattern}")
     # The export pipeline writes the fixed first-50k-doc validation set to fineweb_val_*.
     tokens = np.ascontiguousarray(np.concatenate([load_data_shard(file) for file in files], axis=0))
     usable = ((tokens.size - 1) // seq_len) * seq_len
+    if max_tokens > 0:
+        usable = min(usable, (max_tokens // seq_len) * seq_len)
     if usable <= 0:
         raise ValueError(f"Validation split is too short for TRAIN_SEQ_LEN={seq_len}")
     return tokens[: usable + 1]
@@ -863,7 +962,7 @@ def main() -> None:
         args.data_path,
         args.tokenizer_path,
     )
-    val_tokens = load_validation_tokens(args.val_files, args.train_seq_len)
+    val_tokens = load_validation_tokens(args.val_files, args.train_seq_len, max_tokens=args.val_max_tokens)
 
     base_bytes_lut, has_leading_space_lut, is_boundary_token_lut = build_sentencepiece_luts(
         sp, args.vocab_size
@@ -914,6 +1013,8 @@ def main() -> None:
     log(f"mlx_version:{mx.__version__}")
     log(f"train_loader:shards pattern={args.train_files}")
     log(f"val_loader:shards pattern={args.val_files} tokens:{val_tokens.size - 1}")
+    if args.val_max_tokens > 0:
+        log(f"val_loader:subset max_tokens:{args.val_max_tokens}")
     if expected_train_files is None:
         log(f"train_loader:dataset:{dataset_name} train_shards:{actual_train_files}")
     elif actual_train_files < expected_train_files:
@@ -1070,7 +1171,9 @@ def main() -> None:
     ratio = quant_stats["baseline_tensor_bytes"] / max(quant_stats["int8_payload_bytes"], 1)
     log(
         f"serialized_model_int8_zlib:{quant_file_bytes} bytes "
-        f"(payload:{quant_stats['int8_payload_bytes']} raw_pickle:{quant_serialized_bytes} payload_ratio:{ratio:.2f}x)"
+        f"(payload:{quant_stats['int8_payload_bytes']} raw_pickle:{quant_serialized_bytes} payload_ratio:{ratio:.2f}x "
+        f"low_rank:{quant_stats['low_rank_selected_count']}/{quant_stats['low_rank_candidate_count']} "
+        f"low_rank_bytes:{quant_stats['low_rank_bytes']})"
     )
 
     with quant_path.open("rb") as f:

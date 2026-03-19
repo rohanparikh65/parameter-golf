@@ -49,6 +49,7 @@ class Hyperparameters:
     val_batch_size = int(os.environ.get("VAL_BATCH_SIZE", 524_288))
     val_loss_every = int(os.environ.get("VAL_LOSS_EVERY", 1000))
     train_log_every = int(os.environ.get("TRAIN_LOG_EVERY", 200))
+    val_max_tokens = int(os.environ.get("VAL_MAX_TOKENS", 0))
 
     # Training length.
     iterations = int(os.environ.get("ITERATIONS", 20000))
@@ -204,13 +205,15 @@ def build_sentencepiece_luts(
     )
 
 
-def load_validation_tokens(pattern: str, seq_len: int) -> Tensor:
+def load_validation_tokens(pattern: str, seq_len: int, max_tokens: int = 0) -> Tensor:
     files = [Path(p) for p in sorted(glob.glob(pattern))]
     if not files:
         raise FileNotFoundError(f"No files found for pattern: {pattern}")
     # The export pipeline writes the fixed first-50k-doc validation set to fineweb_val_*.
     tokens = torch.cat([load_data_shard(file) for file in files]).contiguous()
     usable = ((tokens.numel() - 1) // seq_len) * seq_len
+    if max_tokens > 0:
+        usable = min(usable, (max_tokens // seq_len) * seq_len)
     if usable <= 0:
         raise ValueError(f"Validation split is too short for TRAIN_SEQ_LEN={seq_len}")
     return tokens[: usable + 1]
@@ -306,6 +309,12 @@ INT8_KEEP_FLOAT_STORE_DTYPE = torch.float16
 INT8_PER_ROW_SCALE_DTYPE = torch.float16
 INT8_CLIP_PERCENTILE = 99.99984
 INT8_CLIP_Q = INT8_CLIP_PERCENTILE / 100.0
+INT8_LOW_RANK_CORRECTION_RANK = int(os.environ.get("INT8_LOW_RANK_CORRECTION_RANK", 1))
+INT8_LOW_RANK_MAX_BYTES = int(os.environ.get("INT8_LOW_RANK_MAX_BYTES", 96_000))
+INT8_LOW_RANK_MIN_NUMEL = int(os.environ.get("INT8_LOW_RANK_MIN_NUMEL", 131_072))
+INT8_LOW_RANK_STORE_DTYPE = torch.float16
+INT8_LOW_RANK_OVERSAMPLE = int(os.environ.get("INT8_LOW_RANK_OVERSAMPLE", 4))
+INT8_LOW_RANK_POWER_ITERS = int(os.environ.get("INT8_LOW_RANK_POWER_ITERS", 2))
 
 def tensor_nbytes(t: Tensor) -> int:
     return int(t.numel()) * int(t.element_size())
@@ -339,6 +348,56 @@ def quantize_float_tensor(t: Tensor) -> tuple[Tensor, Tensor]:
     q = torch.clamp(torch.round(torch.clamp(t32, -clip_abs, clip_abs) / scale), -127, 127).to(torch.int8).contiguous()
     return q, scale
 
+def dequantize_quantized_tensor(q: Tensor, s: Tensor, dtype: torch.dtype) -> Tensor:
+    if s.ndim > 0:
+        scale = s.to(dtype=torch.float32)
+        out = q.float() * scale.view(q.shape[0], *([1] * (q.ndim - 1)))
+    else:
+        out = q.float() * float(s.item())
+    return out.to(dtype=dtype).contiguous()
+
+def randomized_low_rank_factorization(t: Tensor, rank: int) -> tuple[Tensor, Tensor, Tensor] | None:
+    max_rank = min(rank, t.shape[0], t.shape[1])
+    if max_rank <= 0:
+        return None
+    sketch_rank = min(max_rank + max(INT8_LOW_RANK_OVERSAMPLE, 0), t.shape[0], t.shape[1])
+    if sketch_rank <= 0:
+        return None
+
+    # Keep export deterministic while avoiding the cost of a full SVD for rank-1/2 corrections.
+    generator = torch.Generator(device=t.device)
+    generator.manual_seed(0)
+    omega = torch.randn((t.shape[1], sketch_rank), dtype=torch.float32, device=t.device, generator=generator)
+    q, _ = torch.linalg.qr(t @ omega, mode="reduced")
+    for _ in range(max(INT8_LOW_RANK_POWER_ITERS, 0)):
+        q, _ = torch.linalg.qr(t @ (t.T @ q), mode="reduced")
+    b = q.T @ t
+    u_tilde, sing, vh = torch.linalg.svd(b, full_matrices=False)
+    u = q @ u_tilde[:, :max_rank]
+    return u, sing[:max_rank], vh[:max_rank, :]
+
+def build_low_rank_correction(t: Tensor, q: Tensor, s: Tensor, rank: int) -> dict[str, object] | None:
+    if rank <= 0 or t.ndim != 2 or t.numel() < INT8_LOW_RANK_MIN_NUMEL:
+        return None
+    residual = t.float() - dequantize_quantized_tensor(q, s, dtype=torch.float32)
+    factors = randomized_low_rank_factorization(residual, rank=rank)
+    if factors is None:
+        return None
+    u, sing, vh = factors
+    left = (u * sing).to(dtype=INT8_LOW_RANK_STORE_DTYPE).contiguous()
+    right = vh.to(dtype=INT8_LOW_RANK_STORE_DTYPE).contiguous()
+    captured_energy = float(sing.square().sum().item())
+    bytes_used = tensor_nbytes(left) + tensor_nbytes(right)
+    if bytes_used <= 0 or captured_energy <= 0.0:
+        return None
+    return {
+        "left": left,
+        "right": right,
+        "rank": int(sing.numel()),
+        "bytes": bytes_used,
+        "score": captured_energy / bytes_used,
+    }
+
 def quantize_state_dict_int8(state_dict: dict[str, Tensor]):
     # Single supported clean-script export format:
     # - per-row int8 for 2D float tensors
@@ -350,9 +409,22 @@ def quantize_state_dict_int8(state_dict: dict[str, Tensor]):
     dtypes: dict[str, str] = {}
     passthrough: dict[str, Tensor] = {}
     passthrough_orig_dtypes: dict[str, str] = {}
+    low_rank_left: dict[str, Tensor] = {}
+    low_rank_right: dict[str, Tensor] = {}
+    low_rank_candidates: list[tuple[str, dict[str, object]]] = []
     qmeta: dict[str, dict[str, object]] = {}
     stats = dict.fromkeys(
-        ("param_count", "num_tensors", "num_float_tensors", "num_nonfloat_tensors", "baseline_tensor_bytes", "int8_payload_bytes"),
+        (
+            "param_count",
+            "num_tensors",
+            "num_float_tensors",
+            "num_nonfloat_tensors",
+            "baseline_tensor_bytes",
+            "int8_payload_bytes",
+            "low_rank_candidate_count",
+            "low_rank_selected_count",
+            "low_rank_bytes",
+        ),
         0,
     )
 
@@ -384,14 +456,36 @@ def quantize_state_dict_int8(state_dict: dict[str, Tensor]):
         scales[name] = s
         dtypes[name] = str(t.dtype).removeprefix("torch.")
         stats["int8_payload_bytes"] += tensor_nbytes(q) + tensor_nbytes(s)
+        correction = build_low_rank_correction(t, q, s, rank=INT8_LOW_RANK_CORRECTION_RANK)
+        if correction is not None:
+            low_rank_candidates.append((name, correction))
+            stats["low_rank_candidate_count"] += 1
+
+    if INT8_LOW_RANK_MAX_BYTES > 0 and low_rank_candidates:
+        remaining_low_rank_bytes = INT8_LOW_RANK_MAX_BYTES
+        low_rank_candidates.sort(key=lambda item: item[1]["score"], reverse=True)
+        for name, correction in low_rank_candidates:
+            bytes_used = int(correction["bytes"])
+            if bytes_used > remaining_low_rank_bytes:
+                continue
+            low_rank_left[name] = correction["left"]
+            low_rank_right[name] = correction["right"]
+            qmeta.setdefault(name, {})["low_rank_rank"] = int(correction["rank"])
+            remaining_low_rank_bytes -= bytes_used
+            stats["int8_payload_bytes"] += bytes_used
+            stats["low_rank_selected_count"] += 1
+            stats["low_rank_bytes"] += bytes_used
 
     obj: dict[str, object] = {
-        "__quant_format__": "int8_clean_per_row_v1",
+        "__quant_format__": "int8_clean_per_row_lowrank_v1",
         "quantized": quantized,
         "scales": scales,
         "dtypes": dtypes,
         "passthrough": passthrough,
     }
+    if low_rank_left:
+        obj["low_rank_left"] = low_rank_left
+        obj["low_rank_right"] = low_rank_right
     if qmeta:
         obj["qmeta"] = qmeta
     if passthrough_orig_dtypes:
@@ -402,16 +496,15 @@ def dequantize_state_dict_int8(obj: dict[str, object]) -> dict[str, Tensor]:
     out: dict[str, Tensor] = {}
     qmeta = obj.get("qmeta", {})
     passthrough_orig_dtypes = obj.get("passthrough_orig_dtypes", {})
+    low_rank_left = obj.get("low_rank_left", {})
+    low_rank_right = obj.get("low_rank_right", {})
     for name, q in obj["quantized"].items():
         dtype = getattr(torch, obj["dtypes"][name])
         s = obj["scales"][name]
-        if qmeta.get(name, {}).get("scheme") == "per_row" or s.ndim > 0:
-            s = s.to(dtype=torch.float32)
-            # Broadcast the saved row scale back across trailing dimensions.
-            out[name] = (q.float() * s.view(q.shape[0], *([1] * (q.ndim - 1)))).to(dtype=dtype).contiguous()
-        else:
-            scale = float(s.item())
-            out[name] = (q.float() * scale).to(dtype=dtype).contiguous()
+        out[name] = dequantize_quantized_tensor(q, s, dtype=dtype)
+        if name in low_rank_left:
+            correction = low_rank_left[name].float() @ low_rank_right[name].float()
+            out[name] = (out[name].float() + correction).to(dtype=dtype).contiguous()
     for name, t in obj["passthrough"].items():
         # Restore small tensors, undoing the temporary fp16 storage cast if needed.
         out_t = t.detach().to("cpu").contiguous()
@@ -811,13 +904,15 @@ def main() -> None:
         )
     dataset_dir = Path(args.data_path).resolve()
     actual_train_files = len(list(dataset_dir.glob("fineweb_train_*.bin")))
-    val_tokens = load_validation_tokens(args.val_files, args.train_seq_len)
+    val_tokens = load_validation_tokens(args.val_files, args.train_seq_len, max_tokens=args.val_max_tokens)
     base_bytes_lut, has_leading_space_lut, is_boundary_token_lut = build_sentencepiece_luts(
         sp, args.vocab_size, device
     )
     log0(f"val_bpb:enabled tokenizer_kind=sentencepiece tokenizer_path={args.tokenizer_path}")
     log0(f"train_loader:dataset:{dataset_dir.name} train_shards:{actual_train_files}")
     log0(f"val_loader:shards pattern={args.val_files} tokens:{val_tokens.numel() - 1}")
+    if args.val_max_tokens > 0:
+        log0(f"val_loader:subset max_tokens:{args.val_max_tokens}")
 
     # -----------------------------
     # MODEL + OPTIMIZER SETUP
@@ -1087,7 +1182,9 @@ def main() -> None:
         ratio = quant_stats["baseline_tensor_bytes"] / max(quant_stats["int8_payload_bytes"], 1)
         log0(
             f"Serialized model int8+zlib: {quant_file_bytes} bytes "
-            f"(payload:{quant_stats['int8_payload_bytes']} raw_torch:{quant_raw_bytes} payload_ratio:{ratio:.2f}x)"
+            f"(payload:{quant_stats['int8_payload_bytes']} raw_torch:{quant_raw_bytes} payload_ratio:{ratio:.2f}x "
+            f"low_rank:{quant_stats['low_rank_selected_count']}/{quant_stats['low_rank_candidate_count']} "
+            f"low_rank_bytes:{quant_stats['low_rank_bytes']})"
         )
         log0(f"Total submission size int8+zlib: {quant_file_bytes + code_bytes} bytes")
 
